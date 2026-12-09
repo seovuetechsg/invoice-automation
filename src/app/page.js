@@ -148,6 +148,8 @@ export default function Home() {
     open: false,
     target: 'invoice', // 'invoice' | 'payment'
     facingMode: 'environment',
+    deviceId: '',
+    devices: [],
     error: ''
   });
 
@@ -888,37 +890,72 @@ export default function Home() {
     }
   }
 
-  async function startWebcamStream(facingMode = 'environment') {
+  async function startWebcamStream(options = 'environment') {
+    const opts = typeof options === 'string' ? { facingMode: options } : (options || {});
+    const facingMode = opts.facingMode || 'environment';
+    const requestedDeviceId = opts.deviceId || '';
     stopCameraStream();
-    try {
-      const constraints = {
-        video: {
-          facingMode: { ideal: facingMode },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 }
-        },
-        audio: false
-      };
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+
+    const attachStream = async (stream) => {
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
       }
-      setCameraModal(prev => ({ ...prev, facingMode, error: '' }));
+      const activeTrack = stream.getVideoTracks()[0];
+      const activeDeviceId = activeTrack?.getSettings?.().deviceId || requestedDeviceId || '';
+      let videoDevices = [];
+      try {
+        const allDevices = await navigator.mediaDevices.enumerateDevices();
+        videoDevices = allDevices.filter(d => d.kind === 'videoinput');
+      } catch (e) {}
+      if (activeDeviceId && typeof window !== 'undefined') {
+        try { localStorage.setItem('preferredCameraDeviceId', activeDeviceId); } catch (e) {}
+      }
+      setCameraModal(prev => ({
+        ...prev,
+        facingMode,
+        deviceId: activeDeviceId,
+        devices: videoDevices,
+        error: ''
+      }));
+    };
+
+    try {
+      const videoConstraint = requestedDeviceId
+        ? { deviceId: { exact: requestedDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+        : { facingMode: { ideal: facingMode }, width: { ideal: 1920 }, height: { ideal: 1080 } };
+      const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
+      await attachStream(stream);
     } catch (err) {
       try {
-        const fallbackStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-        streamRef.current = fallbackStream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = fallbackStream;
-        }
-        setCameraModal(prev => ({ ...prev, error: '' }));
+        const fallbackConstraint = requestedDeviceId ? { deviceId: { exact: requestedDeviceId } } : true;
+        const fallbackStream = await navigator.mediaDevices.getUserMedia({ video: fallbackConstraint, audio: false });
+        await attachStream(fallbackStream);
       } catch (fbErr) {
+        if (requestedDeviceId) {
+          try { localStorage.removeItem('preferredCameraDeviceId'); } catch (e) {}
+          try {
+            const defaultStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+            await attachStream(defaultStream);
+            return;
+          } catch (defErr) {}
+        }
         setCameraModal(prev => ({
           ...prev,
           error: `Unable to access camera (${fbErr.message || 'Permission denied'}). You can also click "Use File / Native Camera" below.`
         }));
       }
+    }
+  }
+
+  function switchToNextCamera() {
+    const list = cameraModal.devices || [];
+    if (list.length > 1) {
+      const curIdx = list.findIndex(d => d.deviceId === cameraModal.deviceId);
+      const nextDev = list[(curIdx + 1) % list.length];
+      startWebcamStream({ deviceId: nextDev.deviceId, facingMode: cameraModal.facingMode });
+    } else {
+      startWebcamStream({ facingMode: cameraModal.facingMode === 'environment' ? 'user' : 'environment' });
     }
   }
 
@@ -934,8 +971,10 @@ export default function Home() {
     }
 
     if (typeof navigator !== 'undefined' && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-      setCameraModal({ open: true, target, facingMode: 'environment', error: '' });
-      setTimeout(() => startWebcamStream('environment'), 100);
+      let savedDeviceId = '';
+      try { savedDeviceId = localStorage.getItem('preferredCameraDeviceId') || ''; } catch (e) {}
+      setCameraModal({ open: true, target, facingMode: 'environment', deviceId: savedDeviceId, devices: [], error: '' });
+      setTimeout(() => startWebcamStream(savedDeviceId ? { deviceId: savedDeviceId } : { facingMode: 'environment' }), 100);
     } else {
       if (target === 'payment') {
         payCameraInputRef.current?.click();
@@ -1024,38 +1063,142 @@ export default function Home() {
     }
   }
 
-  // Helper: Compress/resize base64 dataUrl image so it stays well under Groq's 4MB base64 limit
-  async function compressImageDataUrl(dataUrl, maxDim = 1800, quality = 0.85) {
-    if (typeof window === 'undefined' || !dataUrl || !dataUrl.startsWith('data:image/')) return dataUrl;
-    // Only compress if larger than ~1.5MB or non-jpeg/png
-    if (dataUrl.length < 1500000) return dataUrl;
-    return new Promise((resolve) => {
-      const img = new Image();
-      img.onload = () => {
-        let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          if (width > height) {
-            height = Math.round((height * maxDim) / width);
-            width = maxDim;
-          } else {
-            width = Math.round((width * maxDim) / height);
-            height = maxDim;
-          }
+  // Helper: Convert base64 dataUrl to Blob without using fetch(dataUrl) (avoids iOS Safari large dataUrl failures)
+  function dataUrlToBlob(dataUrl) {
+    const parts = dataUrl.split(',');
+    const mime = (parts[0].match(/:(.*?);/) || [])[1] || 'image/jpeg';
+    const binStr = atob(parts[1]);
+    const len = binStr.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) bytes[i] = binStr.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
+  }
+
+  // Helper: Load an image source with EXIF orientation properly applied (safe across iOS Safari, Android Chrome, Desktop)
+  async function loadUprightImageSource(dataUrl) {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const blob = dataUrlToBlob(dataUrl);
+        try {
+          const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+          return { source: bmp, width: bmp.width, height: bmp.height, close: () => typeof bmp.close === 'function' && bmp.close() };
+        } catch (optErr) {
+          const bmp = await createImageBitmap(blob);
+          return { source: bmp, width: bmp.width, height: bmp.height, close: () => typeof bmp.close === 'function' && bmp.close() };
         }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', quality));
-      };
-      img.onerror = () => resolve(dataUrl);
+      } catch (e) {
+        // Fall through to HTML Image loader
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve({ source: img, width: img.naturalWidth || img.width, height: img.naturalHeight || img.height, close: () => {} });
+      img.onerror = reject;
       img.src = dataUrl;
     });
   }
 
+  // Helper: Orientation-safe, high-clarity image preparation that ALWAYS bakes EXIF orientation and stays under Groq's 4MB base64 limit
+  async function compressImageDataUrl(dataUrl, maxDim = 2560, quality = 0.92, maxBase64Len = 3600000) {
+    if (typeof window === 'undefined' || !dataUrl || !dataUrl.startsWith('data:image/')) return dataUrl;
+
+    const renderToJpeg = (source, srcW, srcH, targetMaxDim, q) => {
+      let width = srcW;
+      let height = srcH;
+      if (width > targetMaxDim || height > targetMaxDim) {
+        if (width > height) {
+          height = Math.round((height * targetMaxDim) / width);
+          width = targetMaxDim;
+        } else {
+          width = Math.round((width * targetMaxDim) / height);
+          height = targetMaxDim;
+        }
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(source, 0, 0, width, height);
+      return canvas.toDataURL('image/jpeg', q);
+    };
+
+    try {
+      const loaded = await loadUprightImageSource(dataUrl);
+      try {
+        let result = renderToJpeg(loaded.source, loaded.width, loaded.height, maxDim, quality);
+        if (result.length > maxBase64Len) {
+          result = renderToJpeg(loaded.source, loaded.width, loaded.height, 2048, 0.86);
+        }
+        if (result.length > maxBase64Len) {
+          result = renderToJpeg(loaded.source, loaded.width, loaded.height, 1600, 0.82);
+        }
+        return result;
+      } finally {
+        loaded.close();
+      }
+    } catch (e) {
+      return dataUrl;
+    }
+  }
+
+  // Helper: Slice tall payment list photos into overlapping high-res horizontal strips so Groq Vision sees every row at 2x zoom
+  async function slicePaymentListImage(dataUrl, maxStripDim = 2200, quality = 0.92) {
+    if (typeof window === 'undefined' || !dataUrl || !dataUrl.startsWith('data:image/')) return [dataUrl];
+    try {
+      const loaded = await loadUprightImageSource(dataUrl);
+      try {
+        const { source, width, height } = loaded;
+        // Only slice portrait or near-square tables (tall documents where a single pass shrinks rows too much)
+        let ranges = null;
+        if (height > width * 1.9) {
+          ranges = [[0, 0.40], [0.30, 0.70], [0.60, 1.0]];
+        } else if (height >= width * 0.85) {
+          ranges = [[0, 0.58], [0.42, 1.0]];
+        } else {
+          // Wide landscape image — return single upright high-res canvas JPEG
+          ranges = [[0, 1.0]];
+        }
+
+        const strips = ranges.map(([startFrac, endFrac]) => {
+          const sy = Math.floor(height * startFrac);
+          const sh = Math.max(1, Math.ceil(height * endFrac) - sy);
+          let dw = width;
+          let dh = sh;
+          if (dw > maxStripDim || dh > maxStripDim) {
+            if (dw > dh) {
+              dh = Math.round((dh * maxStripDim) / dw);
+              dw = maxStripDim;
+            } else {
+              dw = Math.round((dw * maxStripDim) / dh);
+              dh = maxStripDim;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = dw;
+          canvas.height = dh;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, dw, dh);
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(source, 0, sy, width, sh, 0, 0, dw, dh);
+          return canvas.toDataURL('image/jpeg', quality);
+        });
+        return strips;
+      } finally {
+        loaded.close();
+      }
+    } catch (e) {
+      return [dataUrl];
+    }
+  }
+
   // Unified Grok (xAI) & Groq Cloud API helper with live model discovery & hybrid OCR fallback
-  async function callGrokOrGroqAPI(rawKey, messages, isVision = true) {
+  async function callGrokOrGroqAPI(rawKey, messages, isVision = true, skipImagePrep = false) {
     const cleanKey = (rawKey || '').trim();
     if (!cleanKey) {
       throw new Error("Groq / Grok API Key is missing. Configure it in the Parser AI tab.");
@@ -1074,6 +1217,9 @@ export default function Home() {
         const newContent = await Promise.all(m.content.map(async (part) => {
           if (part.type === 'image_url' && part.image_url?.url) {
             extractedImageUrl = part.image_url.url;
+            if (skipImagePrep && part.image_url.url.length < 3600000) {
+              return part;
+            }
             const compressed = await compressImageDataUrl(part.image_url.url);
             extractedImageUrl = compressed;
             return { ...part, image_url: { ...part.image_url, url: compressed } };
@@ -1129,14 +1275,10 @@ export default function Home() {
     let modelsToTry = [];
     if (isGroqCloud) {
       if (isVision) {
-        // If user explicitly chose a Hybrid OCR + Text model (like llama-3.3-70b-versatile), skip straight to Hybrid OCR + Text
-        const forceHybridOcr = parserSettings.grokModel && /llama-3\.3|gpt-oss/i.test(parserSettings.grokModel);
-        if (!forceHybridOcr) {
-          modelsToTry = [...preferredGroqVision];
-          if (availableModelIds) {
-            const liveVision = availableModelIds.filter(isVisionCapableId);
-            modelsToTry = [...modelsToTry, ...liveVision].filter(id => availableModelIds.includes(id));
-          }
+        modelsToTry = [...preferredGroqVision];
+        if (availableModelIds) {
+          const liveVision = availableModelIds.filter(isVisionCapableId);
+          modelsToTry = [...modelsToTry, ...liveVision].filter(id => availableModelIds.includes(id));
         }
       } else {
         modelsToTry = [...preferredGroqText];
@@ -1158,23 +1300,33 @@ export default function Home() {
 
     for (const modelName of uniqueModels) {
       try {
+        const isQwen3 = /^qwen\/qwen3/i.test(modelName);
+        // Groq free tier enforces a 1,000 Output Tokens Per Minute (OTPM) limit on qwen3.8-27b vision;
+        // keeping max_tokens at 900 + reasoning_effort:'none' prevents HTTP 429 fallback to local Tesseract OCR!
+        const safeMaxTokens = (isGroqCloud && (isVision || isQwen3)) ? 900 : 4096;
+        const buildBody = (useJsonFormat = true, useReasoningNone = isQwen3, tokenLimit = safeMaxTokens) => {
+          const body = {
+            model: modelName,
+            temperature: 0,
+            max_tokens: tokenLimit,
+            messages: preparedMessages
+          };
+          if (useJsonFormat) body.response_format = { type: 'json_object' };
+          if (useReasoningNone) body.reasoning_effort = 'none';
+          return JSON.stringify(body);
+        };
+
         let response = await fetch(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${cleanKey}`
           },
-          body: JSON.stringify({
-            model: modelName,
-            response_format: { type: 'json_object' },
-            temperature: 0.1,
-            messages: preparedMessages
-          })
+          body: buildBody(true, isQwen3, safeMaxTokens)
         });
         if (!response.ok) {
           const errData = await response.json().catch(() => null);
           const errMsg = errData?.error?.message || `HTTP ${response.status}`;
-          // If Groq rejected json_object mode (json_validate_failed), retry once without response_format
           if (/json_validate_failed|response_format|failed to generate json/i.test(errMsg)) {
             response = await fetch(endpoint, {
               method: 'POST',
@@ -1182,11 +1334,25 @@ export default function Home() {
                 'Content-Type': 'application/json',
                 'Authorization': `Bearer ${cleanKey}`
               },
-              body: JSON.stringify({
-                model: modelName,
-                temperature: 0.1,
-                messages: preparedMessages
-              })
+              body: buildBody(false, isQwen3, safeMaxTokens)
+            });
+          } else if (/reasoning_effort/i.test(errMsg)) {
+            response = await fetch(endpoint, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${cleanKey}`
+              },
+              body: buildBody(true, false, safeMaxTokens)
+            });
+          } else if (/OTPM|reduce max_tokens|expected output tokens/i.test(errMsg) && safeMaxTokens > 900) {
+            response = await fetch(endpoint, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${cleanKey}`
+              },
+              body: buildBody(true, isQwen3, 900)
             });
           } else {
             throw new Error(`${modelName}: ${errMsg}`);
@@ -1199,6 +1365,7 @@ export default function Home() {
         const resData = await response.json();
         const content = resData?.choices?.[0]?.message?.content?.trim();
         if (!content) throw new Error(`${modelName}: Empty response`);
+        logToConsole(`✓ AI extraction succeeded via ${modelName}`, 'info');
         return parseJsonFromAIContent(content);
       } catch (err) {
         lastErr = err;
@@ -1206,35 +1373,76 @@ export default function Home() {
       }
     }
 
-    // Hybrid OCR + Groq Text LLM Fallback when Vision models are unavailable or reject the image
+    // Cloud AI Auto-Fallback: switch to another configured Cloud AI Vision provider (Gemini -> OpenAI). Never fall back to local Tesseract OCR.
     if (isVision && extractedImageUrl) {
-      logToConsole("Switching to Hybrid OCR + Groq LPU Text AI extraction...", 'info');
-      const { createWorker } = await import('tesseract.js');
-      const worker = await createWorker('eng');
-      const ocrResult = await worker.recognize(extractedImageUrl);
-      await worker.terminate();
-      const ocrText = (ocrResult?.data?.text || '').trim();
-      if (!ocrText) {
-        throw new Error(`Image OCR returned empty text and vision models failed (${lastErr?.message || 'no vision model available'}).`);
-      }
-      setRawText(ocrText);
-      setShowTextSection(true);
-
       const sysMsg = messages.find(m => m.role === 'system')?.content || 'Return ONLY a valid JSON object.';
       const userParts = messages.find(m => m.role === 'user')?.content;
       const userPromptText = Array.isArray(userParts)
         ? (userParts.find(p => p.type === 'text')?.text || 'Extract the requested data into JSON.')
         : '';
+      const combinedPrompt = `${sysMsg}\n\n${userPromptText}`.trim();
 
-      const textMessages = [
-        { role: 'system', content: sysMsg },
-        { role: 'user', content: `${userPromptText}\n\nDocument OCR Text:\n${ocrText}` }
-      ];
-      const parsedRes = await callGrokOrGroqAPI(cleanKey, textMessages, false);
-      if (parsedRes && typeof parsedRes === 'object') {
-        parsedRes._ocrText = ocrText;
+      // 1) Auto-switch to Google Gemini Vision if configured
+      if (parserSettings.geminiKey && parserSettings.geminiKey.trim()) {
+        try {
+          logToConsole(`Groq/Grok Vision unavailable (${lastErr?.message || 'error'}). Auto-switching to Google Gemini Vision...`, 'warn');
+          const b64Parts = extractedImageUrl.split(',');
+          const mimeType = (b64Parts[0]?.match(/:(.*?);/) || [])[1] || 'image/jpeg';
+          const base64Data = b64Parts[1];
+          const gemRes = await callGeminiWithFallback(parserSettings.geminiKey.trim(), {
+            contents: [{
+              parts: [
+                { text: combinedPrompt },
+                { inlineData: { mimeType, data: base64Data } }
+              ]
+            }],
+            safetySettings: [
+              { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+              { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+              { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+              { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
+            ],
+            generationConfig: { responseMimeType: 'application/json' }
+          });
+          logToConsole('✓ Auto-fallback extraction succeeded via Google Gemini Vision.', 'success');
+          return gemRes;
+        } catch (gemErr) {
+          logToConsole(`Backup Gemini Vision failed (${gemErr.message}).`, 'warn');
+        }
       }
-      return parsedRes;
+
+      // 2) Auto-switch to OpenAI Vision if configured
+      if (parserSettings.openaiKey && parserSettings.openaiKey.trim()) {
+        try {
+          logToConsole('Auto-switching to OpenAI Vision...', 'warn');
+          const oaRes = await fetch('https://api.openai.com/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${parserSettings.openaiKey.trim()}`
+            },
+            body: JSON.stringify({
+              model: parserSettings.openaiModel || 'gpt-4o-mini',
+              response_format: { type: 'json_object' },
+              temperature: 0,
+              max_tokens: 4096,
+              messages: preparedMessages
+            })
+          });
+          if (oaRes.ok) {
+            const oaData = await oaRes.json();
+            const oaContent = oaData?.choices?.[0]?.message?.content?.trim();
+            if (oaContent) {
+              logToConsole(`✓ Auto-fallback extraction succeeded via OpenAI (${parserSettings.openaiModel || 'gpt-4o-mini'}).`, 'success');
+              return parseJsonFromAIContent(oaContent);
+            }
+          }
+        } catch (oaErr) {
+          logToConsole(`Backup OpenAI Vision failed (${oaErr.message}).`, 'warn');
+        }
+      }
+
+      throw new Error(`Cloud Vision failed (${lastErr?.message || 'no vision model available'}). Local OCR is disabled — retry shortly or add a backup Gemini/OpenAI API key in AI Settings.`);
     }
 
     throw new Error(`Groq/Grok API failed: ${lastErr?.message}`);
@@ -1386,7 +1594,7 @@ export default function Home() {
           parsedJson = await callGeminiWithFallback(cleanKey, {
             contents: [{
               parts: [
-                { text: `Extract structured data from this invoice. Identify the Supplier/Vendor name, Tax Invoice No (invoice_number). If no invoice/bill number is detected, extract the Sales Order (SO) number instead for the 'invoice_number' field. Also extract Invoice Date (date), Grand Total (grand_total), and all Line Items. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include features, specs, product descriptions, or long text. Keep it very short. If discount exists, extract rate as unit price minus discount. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON matching this schema: {\"invoice_number\":\"...\",\"date\":\"YYYY-MM-DD\",\"supplier\":\"...\",\"grand_total\":0.0,\"items\":[{\"description\":\"...\",\"qty\":1,\"rate\":0.0,\"amount\":0.0,\"serial_nos\":\"SN1, SN2\"}]}` },
+                { text: `Extract structured data from this invoice. Identify the Supplier/Vendor name (the SELLER/ISSUER at the top header/letterhead — NEVER the buyer under 'BILL TO:', 'SHIP TO:', 'SOLD TO:', or 'CUSTOMER:'; if no issuer/supplier name is shown, return \"\"). Read the supplier name carefully character-by-character (e.g. 'VISKOU', not 'VSKOU'). Extract Tax Invoice No (invoice_number). If no invoice/bill number is detected, extract the Sales Order (SO) number instead for the 'invoice_number' field. Also extract Invoice Date (date), Grand Total (grand_total), and all Line Items. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include features, specs, product descriptions, or long text. Keep it very short. If discount exists, extract rate as unit price minus discount. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON matching this schema: {\"invoice_number\":\"...\",\"date\":\"YYYY-MM-DD\",\"supplier\":\"...\",\"grand_total\":0.0,\"items\":[{\"description\":\"...\",\"qty\":1,\"rate\":0.0,\"amount\":0.0,\"serial_nos\":\"SN1, SN2\"}]}` },
                 { inlineData: { mimeType, data: base64Data } }
               ]
             }],
@@ -1396,7 +1604,7 @@ export default function Home() {
           parsedJson = await callGrokOrGroqAPI(parserSettings.grokKey, [
             {
               role: 'system',
-              content: "You are an expert invoice visual parser. For the 'invoice_number' field, if no invoice/bill number is detected in the text, extract the Sales Order (SO) number instead as a fallback. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include features, specifications, or descriptions. Keep it very short. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON object matching this schema:\n{\n  \"invoice_number\": \"...\",\n  \"date\": \"YYYY-MM-DD\",\n  \"supplier\": \"...\",\n  \"grand_total\": 0.0,\n  \"items\": [\n    { \"description\": \"...\", \"qty\": 1, \"rate\": 0.0, \"amount\": 0.0, \"serial_nos\": \"\" }\n  ]\n}"
+              content: "You are an expert invoice visual parser. For 'supplier', extract ONLY the SELLER/ISSUER company name from the top header/letterhead — NEVER extract the buyer company under 'BILL TO:', 'SHIP TO:', 'SOLD TO:', or 'CUSTOMER:' (if no supplier/issuer is shown, return \"\"). Read every letter of the supplier name carefully (e.g. 'VISKOU', not 'VSKOU'). For the 'invoice_number' field, if no invoice/bill number is detected in the text, extract the Sales Order (SO) number instead as a fallback. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include features, specifications, or descriptions. Keep it very short. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON object matching this schema:\n{\n  \"invoice_number\": \"...\",\n  \"date\": \"YYYY-MM-DD\",\n  \"supplier\": \"...\",\n  \"grand_total\": 0.0,\n  \"items\": [\n    { \"description\": \"...\", \"qty\": 1, \"rate\": 0.0, \"amount\": 0.0, \"serial_nos\": \"\" }\n  ]\n}"
             },
             {
               role: 'user',
@@ -1423,7 +1631,7 @@ export default function Home() {
               messages: [
                 {
                   role: 'system',
-                  content: "You are an expert invoice visual parser. For the 'invoice_number' field, if no invoice/bill number is detected in the text, extract the Sales Order (SO) number instead as a fallback. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include features, specifications, or descriptions. Keep it very short. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON object matching this schema:\n{\n  \"invoice_number\": \"...\",\n  \"date\": \"YYYY-MM-DD\",\n  \"supplier\": \"...\",\n  \"grand_total\": 0.0,\n  \"items\": [\n    { \"description\": \"...\", \"qty\": 1, \"rate\": 0.0, \"amount\": 0.0, \"serial_nos\": \"\" }\n  ]\n}"
+                  content: "You are an expert invoice visual parser. For 'supplier', extract ONLY the SELLER/ISSUER company name from the top header/letterhead — NEVER extract the buyer company under 'BILL TO:', 'SHIP TO:', 'SOLD TO:', or 'CUSTOMER:' (if no supplier/issuer is shown, return \"\"). Read every letter of the supplier name carefully (e.g. 'VISKOU', not 'VSKOU'). For the 'invoice_number' field, if no invoice/bill number is detected in the text, extract the Sales Order (SO) number instead as a fallback. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include features, specifications, or descriptions. Keep it very short. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON object matching this schema:\n{\n  \"invoice_number\": \"...\",\n  \"date\": \"YYYY-MM-DD\",\n  \"supplier\": \"...\",\n  \"grand_total\": 0.0,\n  \"items\": [\n    { \"description\": \"...\", \"qty\": 1, \"rate\": 0.0, \"amount\": 0.0, \"serial_nos\": \"\" }\n  ]\n}"
                 },
                 {
                   role: 'user',
@@ -1470,7 +1678,7 @@ export default function Home() {
           parsedJson = await callGeminiWithFallback(cleanKey, {
             contents: [{
               parts: [{
-                text: `Extract structured data from this raw invoice text. Look closely for the Supplier/Vendor name, Tax Invoice No (invoice_number). If no invoice/bill number is detected, extract the Sales Order (SO) number instead for the 'invoice_number' field. Also find Invoice Date (date), Grand Total (grand_total), and all Line Items. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include features, product descriptions, specs, or long marketing texts. Keep it very short. If discount exists, extract rate as unit price minus discount. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON matching this schema: {\"invoice_number\":\"...\",\"date\":\"YYYY-MM-DD\",\"supplier\":\"...\",\"grand_total\":0.0,\"items\":[{\"description\":\"...\",\"qty\":1,\"rate\":0.0,\"amount\":0.0,\"serial_nos\":\"\"}]}\n\nRaw Invoice Text:\n${text}`
+                text: `Extract structured data from this raw invoice text. Look closely for the Supplier/Vendor name (the SELLER/ISSUER at the top header — NEVER the buyer under 'BILL TO:', 'SHIP TO:', 'SOLD TO:', or 'CUSTOMER:'; if none is shown, return \"\"), Tax Invoice No (invoice_number). If no invoice/bill number is detected, extract the Sales Order (SO) number instead for the 'invoice_number' field. Also find Invoice Date (date), Grand Total (grand_total), and all Line Items. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include features, product descriptions, specs, or long marketing texts. Keep it very short. If discount exists, extract rate as unit price minus discount. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON matching this schema: {\"invoice_number\":\"...\",\"date\":\"YYYY-MM-DD\",\"supplier\":\"...\",\"grand_total\":0.0,\"items\":[{\"description\":\"...\",\"qty\":1,\"rate\":0.0,\"amount\":0.0,\"serial_nos\":\"\"}]}\n\nRaw Invoice Text:\n${text}`
               }]
             }],
             generationConfig: { responseMimeType: 'application/json' }
@@ -1479,7 +1687,7 @@ export default function Home() {
           parsedJson = await callGrokOrGroqAPI(parserSettings.grokKey, [
             {
               role: 'system',
-              content: "You are an expert invoice text parser. For the 'invoice_number' field, if no invoice/bill number is detected in the text, extract the Sales Order (SO) number instead as a fallback. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include product features, specifications, or long descriptions. Keep it very short. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON object matching this schema:\n{\n  \"invoice_number\": \"...\",\n  \"date\": \"YYYY-MM-DD\",\n  \"supplier\": \"...\",\n  \"grand_total\": 0.0,\n  \"items\": [\n    { \"description\": \"...\", \"qty\": 1, \"rate\": 0.0, \"amount\": 0.0, \"serial_nos\": \"\" }\n  ]\n}"
+              content: "You are an expert invoice text parser. For 'supplier', extract ONLY the SELLER/ISSUER company name from the top header — NEVER extract the buyer company under 'BILL TO:', 'SHIP TO:', 'SOLD TO:', or 'CUSTOMER:' (if no supplier/issuer is shown, return \"\"). For the 'invoice_number' field, if no invoice/bill number is detected in the text, extract the Sales Order (SO) number instead as a fallback. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include product features, specifications, or long descriptions. Keep it very short. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON object matching this schema:\n{\n  \"invoice_number\": \"...\",\n  \"date\": \"YYYY-MM-DD\",\n  \"supplier\": \"...\",\n  \"grand_total\": 0.0,\n  \"items\": [\n    { \"description\": \"...\", \"qty\": 1, \"rate\": 0.0, \"amount\": 0.0, \"serial_nos\": \"\" }\n  ]\n}"
             },
             {
               role: 'user',
@@ -1500,7 +1708,7 @@ export default function Home() {
               messages: [
                 {
                   role: 'system',
-                  content: "You are an expert invoice text parser. For the 'invoice_number' field, if no invoice/bill number is detected in the text, extract the Sales Order (SO) number instead as a fallback. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include product features, specifications, or long descriptions. Keep it very short. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON object matching this schema:\n{\n  \"invoice_number\": \"...\",\n  \"date\": \"YYYY-MM-DD\",\n  \"supplier\": \"...\",\n  \"grand_total\": 0.0,\n  \"items\": [\n    { \"description\": \"...\", \"qty\": 1, \"rate\": 0.0, \"amount\": 0.0, \"serial_nos\": \"\" }\n  ]\n}"
+                  content: "You are an expert invoice text parser. For 'supplier', extract ONLY the SELLER/ISSUER company name from the top header — NEVER extract the buyer company under 'BILL TO:', 'SHIP TO:', 'SOLD TO:', or 'CUSTOMER:' (if no supplier/issuer is shown, return \"\"). For the 'invoice_number' field, if no invoice/bill number is detected in the text, extract the Sales Order (SO) number instead as a fallback. For the description of each line item, extract ONLY the model code, model name, or item code (e.g. 'MX-200', 'ITEM-101'). Do NOT include product features, specifications, or long descriptions. Keep it very short. CRITICAL: Scan the text directly underneath each item's description for labels like 'Serial No:', 'S/N:', or lists of long numbers. Extract those exact serial numbers as a comma-separated string in 'serial_nos' (leave empty if none). Respond ONLY with a valid JSON object matching this schema:\n{\n  \"invoice_number\": \"...\",\n  \"date\": \"YYYY-MM-DD\",\n  \"supplier\": \"...\",\n  \"grand_total\": 0.0,\n  \"items\": [\n    { \"description\": \"...\", \"qty\": 1, \"rate\": 0.0, \"amount\": 0.0, \"serial_nos\": \"\" }\n  ]\n}"
                 },
                 {
                   role: 'user',
@@ -1675,24 +1883,108 @@ export default function Home() {
     populateVerificationForm(parsedData);
   }
 
-  // Populate Verification form & Match supplier
-  function populateVerificationForm(data) {
-    const query = (data.supplier || "").toLowerCase().trim();
-    let bestMatch = "";
+  // Levenshtein similarity calculator helper (0 to 1 score)
+  function getLevenshteinSimilarity(s1, s2) {
+    if (!s1 || !s2) return 0;
+    const len1 = s1.length;
+    const len2 = s2.length;
     
-    if (query && suppliersList.length > 0) {
-      let maxScore = 0;
-      suppliersList.forEach(s => {
-        const sName = (s.supplier_name || s.name || "").toLowerCase();
-        if (sName.includes(query) || query.includes(sName)) {
-          const score = Math.max(sName.length, query.length);
+    const matrix = [];
+    for (let i = 0; i <= len1; i++) {
+      matrix[i] = [i];
+    }
+    for (let j = 0; j <= len2; j++) {
+      matrix[0][j] = j;
+    }
+    
+    for (let i = 1; i <= len1; i++) {
+      for (let j = 1; j <= len2; j++) {
+        const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
+        matrix[i][j] = Math.min(
+          matrix[i - 1][j] + 1,      // deletion
+          matrix[i][j - 1] + 1,      // insertion
+          matrix[i - 1][j - 1] + cost // substitution
+        );
+      }
+    }
+    
+    const distance = matrix[len1][len2];
+    const maxLen = Math.max(len1, len2);
+    return maxLen === 0 ? 1 : 1 - (distance / maxLen);
+  }
+
+  // Helper: Reject buyer/company names (e.g. from "BILL TO: Vue Tech Pte Ltd") from being treated as Supplier
+  function isBuyerCompanyName(rawName) {
+    const clean = (s) => String(s || '').toLowerCase().replace(/\b(pte|ltd|private|limited|inc|corp|co|singapore|sg)\b/g, ' ').replace(/[^a-z0-9]+/g, '').trim();
+    const q = clean(rawName);
+    if (!q) return false;
+    const activeCo = clean(activeProfile?.company || '');
+    if (activeCo && (q === activeCo || q.includes(activeCo) || activeCo.includes(q))) return true;
+    if (q.includes('vuetech')) return true;
+    return false;
+  }
+
+  // Helper: Match extracted supplier name to ERPNext suppliersList (supports corporate suffix stripping & minor OCR typos like VSKOU -> VISKOU)
+  function findBestSupplierMatch(rawName) {
+    const rawTrim = String(rawName || '').trim();
+    if (!rawTrim || isBuyerCompanyName(rawTrim) || suppliersList.length === 0) return null;
+
+    const cleanSup = (str) => String(str || '').toLowerCase()
+      .replace(/\b(pte|ltd|private|limited|inc|corp|co|singapore|sg)\b/g, ' ')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+
+    const qLower = rawTrim.toLowerCase();
+    const qClean = cleanSup(rawTrim);
+    const qFirst = qClean.split(/\s+/)[0] || '';
+
+    let bestMatch = null;
+    let maxScore = 0;
+
+    suppliersList.forEach(s => {
+      const sName = (s.supplier_name || s.name || '').toLowerCase();
+      const sClean = cleanSup(sName);
+      const sFirst = sClean.split(/\s+/)[0] || '';
+
+      if (sClean && qClean && (sClean === qClean || sClean.includes(qClean) || qClean.includes(sClean))) {
+        const score = (sClean === qClean ? 1000 : 200) + Math.min(sClean.length, qClean.length);
+        if (score > maxScore) {
+          maxScore = score;
+          bestMatch = s;
+        }
+        return;
+      }
+      if (sName.includes(qLower) || qLower.includes(sName)) {
+        const score = 150 + Math.min(sName.length, qLower.length);
+        if (score > maxScore) {
+          maxScore = score;
+          bestMatch = s;
+        }
+        return;
+      }
+      // Fuzzy fallback for single-letter OCR misses (e.g. "VSKOU" -> "VISKOU")
+      if (qClean.length >= 4 && sClean.length >= 4) {
+        const fullSim = getLevenshteinSimilarity(qClean, sClean);
+        const firstSim = (qFirst.length >= 4 && sFirst.length >= 4) ? getLevenshteinSimilarity(qFirst, sFirst) : 0;
+        const bestSim = Math.max(fullSim, firstSim);
+        if (bestSim >= 0.78) {
+          const score = Math.round(bestSim * 100);
           if (score > maxScore) {
             maxScore = score;
-            bestMatch = s.name;
+            bestMatch = s;
           }
         }
-      });
-    }
+      }
+    });
+
+    return bestMatch;
+  }
+
+  // Populate Verification form & Match supplier
+  function populateVerificationForm(data) {
+    const rawSupplier = isBuyerCompanyName(data.supplier) ? '' : (data.supplier || '').trim();
+    const matchedSup = findBestSupplierMatch(rawSupplier);
+    const bestMatch = matchedSup ? matchedSup.name : '';
 
     const consolidatedItems = [];
     if (data.items) {
@@ -1726,15 +2018,15 @@ export default function Home() {
     setInvoiceForm({
       invoice_number: data.invoice_number || '',
       date: data.date || '',
-      supplier: bestMatch || data.supplier || '',
+      supplier: bestMatch || rawSupplier || '',
       grand_total: data.grand_total || 0,
       discount_amount: data.discount_amount || 0,
       items: consolidatedItems
     });
     setPaymentListCodes(data.invoice_number ? [data.invoice_number] : []);
     
-    setSelectedSupplierObject(suppliersList.find(s => s.name === bestMatch) || null);
-    setSupplierQuery(bestMatch ? (suppliersList.find(s => s.name === bestMatch).supplier_name || bestMatch) : data.supplier || '');
+    setSelectedSupplierObject(matchedSup || null);
+    setSupplierQuery(matchedSup ? (matchedSup.supplier_name || matchedSup.name) : rawSupplier || '');
     setShowSupplierDropdown(false);
     
     logToConsole("Verification Form populated with extracted values.", 'info');
@@ -1752,47 +2044,75 @@ export default function Home() {
     }
     
     let supplierRef = selectedSupplierObject;
-    
-    // Auto-create Missing Supplier Check
-    if (!supplierRef && invoiceForm.supplier) {
-      const confirmSupplier = confirm(`⚠️ The supplier "${invoiceForm.supplier}" is NOT found in ERPNext.\n\nWould you like the app to automatically create it as a new Supplier?`);
-      if (confirmSupplier) {
-        logToConsole(`Auto-creating missing supplier "${invoiceForm.supplier}" in ERPNext...`, 'info');
-        try {
-          const payload = { supplier_name: invoiceForm.supplier, supplier_group: "All Supplier Groups" };
-          const res = await erpRequest('/api/resource/Supplier', 'POST', payload);
-          if (res && res.data) {
-             logToConsole(`✓ Successfully created supplier: ${invoiceForm.supplier}`, 'success');
-             setSuppliersList(prev => [...prev, res.data]);
-             setSelectedSupplierObject(res.data);
-             alert(`Supplier "${invoiceForm.supplier}" created successfully!\n\nPlease click "Sync to ERPNext" again to continue.`);
-             return;
-          }
-        } catch (err) {
-           logToConsole(`Retrying supplier creation with group "Local"...`, 'warn');
-           try {
-             const fallbackPayload = { supplier_name: invoiceForm.supplier, supplier_group: "Local" };
-             const fbRes = await erpRequest('/api/resource/Supplier', 'POST', fallbackPayload);
-             if (fbRes && fbRes.data) {
-               logToConsole(`✓ Successfully created supplier: ${invoiceForm.supplier}`, 'success');
-               setSuppliersList(prev => [...prev, fbRes.data]);
-               setSelectedSupplierObject(fbRes.data);
-               alert(`Supplier "${invoiceForm.supplier}" created successfully!\n\nPlease click "Sync to ERPNext" again to continue.`);
-               return;
-             }
-           } catch (fbErr) {
-             alert(`Failed to create supplier. Ensure default Item Groups exist in ERPNext. Error: ${fbErr.message}`);
-             return;
-           }
+    const rawSupplierName = (invoiceForm.supplier || supplierQuery || '').trim();
+
+    // Auto-create Missing Supplier seamlessly using the exact name shown on the invoice
+    if (!supplierRef && rawSupplierName) {
+      logToConsole(`Supplier "${rawSupplierName}" not matched in local cache. Checking ERPNext / auto-creating...`, 'info');
+      try {
+        // 1. Check if it already exists in ERPNext directly
+        const existingCheck = await erpRequest(
+          `/api/resource/Supplier?filters=${encodeURIComponent(JSON.stringify([["supplier_name", "=", rawSupplierName]]))}&fields=${encodeURIComponent(JSON.stringify(["name", "supplier_name"]))}&limit_page_length=1`
+        );
+        if (existingCheck?.data && existingCheck.data.length > 0) {
+          supplierRef = existingCheck.data[0];
+          logToConsole(`✓ Found existing supplier in ERPNext: "${supplierRef.supplier_name || supplierRef.name}"`, 'success');
         }
-      } else {
-        logToConsole(`Sync cancelled by user (missing supplier).`, 'warn');
-        return;
+      } catch (checkErr) {
+        // Proceed to create
       }
+
+      if (!supplierRef) {
+        // 2. Discover valid leaf Supplier Groups from ERPNext so creation never fails on a missing/parent group
+        let candidateGroups = [null]; // null = let ERPNext Buying Settings default apply first
+        try {
+          const sgRes = await erpRequest(
+            `/api/resource/Supplier Group?filters=${encodeURIComponent(JSON.stringify([["is_group", "=", 0]]))}&fields=${encodeURIComponent(JSON.stringify(["name"]))}&limit_page_length=5`
+          );
+          if (sgRes?.data && sgRes.data.length > 0) {
+            sgRes.data.forEach(g => {
+              if (g.name && !candidateGroups.includes(g.name)) candidateGroups.push(g.name);
+            });
+          }
+        } catch (sgErr) {
+          // Ignore and use fallback list below
+        }
+        ["Local", "Services", "Hardware", "Distributor", "All Supplier Groups"].forEach(g => {
+          if (!candidateGroups.includes(g)) candidateGroups.push(g);
+        });
+
+        let lastSupErr = null;
+        for (const groupName of candidateGroups) {
+          try {
+            const payload = groupName
+              ? { supplier_name: rawSupplierName, supplier_group: groupName }
+              : { supplier_name: rawSupplierName };
+            const res = await erpRequest('/api/resource/Supplier', 'POST', payload);
+            if (res && res.data) {
+              supplierRef = res.data;
+              logToConsole(`✓ Auto-created new supplier in ERPNext: "${supplierRef.supplier_name || supplierRef.name}"${groupName ? ` (Group: ${groupName})` : ''}`, 'success');
+              break;
+            }
+          } catch (err) {
+            lastSupErr = err;
+          }
+        }
+
+        if (!supplierRef) {
+          alert(`Failed to auto-create supplier "${rawSupplierName}" in ERPNext. Error: ${lastSupErr?.message || 'Unknown error'}`);
+          return;
+        }
+      }
+
+      // Sync local state with the matched/created supplier and continue immediately
+      setSuppliersList(prev => prev.some(s => s.name === supplierRef.name) ? prev : [...prev, supplierRef]);
+      setSelectedSupplierObject(supplierRef);
+      setSupplierQuery(supplierRef.supplier_name || supplierRef.name);
+      setInvoiceForm(prev => ({ ...prev, supplier: supplierRef.name }));
     }
 
     if (!supplierRef) {
-      alert("Supplier must be linked to an ERPNext supplier record.");
+      alert("Supplier name is empty. Please enter a supplier name before syncing.");
       return;
     }
     
@@ -1978,7 +2298,7 @@ export default function Home() {
       
       if (docType === 'Purchase Order') {
         payload = {
-          supplier: selectedSupplierObject.name,
+          supplier: supplierRef.name,
           supplier_refernce: invoiceForm.invoice_number, // Spelled with typo for standard compatibility
           supplier_reference: invoiceForm.invoice_number, // Fallback for customized doctypes
           remarks: `generated by app | Invoice Sync Automation. Supplier Invoice / Sales Order No: ${invoiceForm.invoice_number}.`, // Backup for resilient queries
@@ -2007,7 +2327,7 @@ export default function Home() {
         endpoint = '/api/resource/Purchase Order';
       } else {
         payload = {
-          supplier: selectedSupplierObject.name,
+          supplier: supplierRef.name,
           bill_no: invoiceForm.invoice_number,
           bill_date: invoiceForm.date || new Date().toISOString().split('T')[0],
           posting_date: invoiceForm.date || new Date().toISOString().split('T')[0],
@@ -2162,11 +2482,11 @@ export default function Home() {
         
         // Auto-save calculated rebate records to Neon Postgres (Only for VISKOU invoices)
         try {
-          const supplierName = (selectedSupplierObject?.supplier_name || selectedSupplierObject?.name || invoiceForm?.supplier || supplierQuery || '').toLowerCase();
+          const supplierName = (supplierRef?.supplier_name || supplierRef?.name || invoiceForm?.supplier || supplierQuery || '').toLowerCase();
           const isViskou = supplierName.includes('viskou');
 
           if (!isViskou) {
-            logToConsole(`ℹ Skipping rebate records: Rebate only applies to supplier VISKOU (current supplier: "${selectedSupplierObject?.supplier_name || invoiceForm.supplier || 'Non-VISKOU'}").`, 'info');
+            logToConsole(`ℹ Skipping rebate records: Rebate only applies to supplier VISKOU (current supplier: "${supplierRef?.supplier_name || invoiceForm.supplier || 'Non-VISKOU'}").`, 'info');
           } else {
             const rebateRecordsToSave = [];
             
@@ -2240,7 +2560,7 @@ export default function Home() {
 
         logAction(
           "SYNC_SUCCESS",
-          selectedSupplierObject.supplier_name,
+          supplierRef.supplier_name || supplierRef.name,
           invoiceForm.grand_total,
           finalDocName,
           { docType: finalDocType, discount: invoiceForm.discount_amount, poName: docName }
@@ -2465,36 +2785,6 @@ export default function Home() {
     if (!query) {
       const fb = listToSearch[0]?.item_code || listToSearch[0]?.name || defaultFallback;
       return { item_code: fb, match_confidence: 'none' };
-    }
-    
-    // Levenshtein similarity calculator helper
-    function getLevenshteinSimilarity(s1, s2) {
-      if (!s1 || !s2) return 0;
-      const len1 = s1.length;
-      const len2 = s2.length;
-      
-      const matrix = [];
-      for (let i = 0; i <= len1; i++) {
-        matrix[i] = [i];
-      }
-      for (let j = 0; j <= len2; j++) {
-        matrix[0][j] = j;
-      }
-      
-      for (let i = 1; i <= len1; i++) {
-        for (let j = 1; j <= len2; j++) {
-          const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
-          matrix[i][j] = Math.min(
-            matrix[i - 1][j] + 1,      // deletion
-            matrix[i][j - 1] + 1,      // insertion
-            matrix[i - 1][j - 1] + cost // substitution
-          );
-        }
-      }
-      
-      const distance = matrix[len1][len2];
-      const maxLen = Math.max(len1, len2);
-      return maxLen === 0 ? 1 : 1 - (distance / maxLen);
     }
 
     function getItemCode(i) {
@@ -2790,7 +3080,7 @@ export default function Home() {
     setPaymentListColor("var(--status-testing)");
     logToConsole(`Uploading payment list file: ${file.name} (${Math.round(file.size / 1024)} KB)...`, 'info');
     
-    if (file.type.startsWith('image/')) {
+    if (file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif)$/i.test(file.name || '')) {
       const reader = new FileReader();
       reader.onload = async (evt) => {
         await extractInvoiceCodesFromImage(evt.target.result);
@@ -2948,7 +3238,7 @@ export default function Home() {
         extractedResult = await callGeminiWithFallback(parserSettings.geminiKey.trim(), {
           contents: [{
             parts: [
-              { text: "Analyze this payment list document. Identify the Supplier/Vendor Name (supplier), and extract all listed Tax Invoice Numbers, Bill Numbers, SO Numbers, reference codes, and line amounts (or debits). IMPORTANT: Do NOT extract the running balance or cumulative total as the amount. Extract ONLY the individual line amount or debit for that specific row. Strip trailing hyphens or dashes from invoice numbers. Keep rows in top-to-bottom order. If a line contains both an SO number and a Tax Invoice number, extract BOTH into their respective fields. Respond ONLY with a valid JSON object matching this schema: {\"supplier\":\"Supplier Name or empty string\",\"items\":[{\"so_no\":\"SO251030089\",\"tax_invoice\":\"ST251103022\",\"amount\":32.70}]}" },
+              { text: "Analyze this payment list document. Identify the Supplier/Vendor Name (supplier), and extract EVERY SINGLE listed row from top to bottom without skipping, summarizing, or omitting any row (even if there are 20 to 50+ rows). For each row, assign sequential row_no (1, 2, 3...) and extract its Tax Invoice Number, Bill Number, SO Number, reference code, and individual line amount (or debit). IMPORTANT: Do NOT extract the running balance or cumulative total as the amount. Strip trailing hyphens or dashes from invoice numbers. Read every digit carefully. If a row contains both an SO number and a Tax Invoice number, extract BOTH into their respective fields. Respond ONLY with a valid JSON object matching this schema: {\"supplier\":\"Supplier Name or empty string\",\"items\":[{\"row_no\":1,\"so_no\":\"SO251030089\",\"tax_invoice\":\"ST251103022\",\"amount\":32.70}]}" },
               { inlineData: { mimeType, data: base64Data } }
             ]
           }],
@@ -2961,19 +3251,40 @@ export default function Home() {
           generationConfig: { responseMimeType: 'application/json' }
         });
       } else if (engineType === 'grok') {
-        extractedResult = await callGrokOrGroqAPI(parserSettings.grokKey, [
+        // Use a single compact JSON schema so all 20-30 rows fit comfortably under Groq's 1,000 OTPM free-tier limit in 1 Vision call
+        const rawGrokRes = await callGrokOrGroqAPI(parserSettings.grokKey, [
           {
             role: 'system',
-            content: "Analyze this payment list document. Identify the Supplier/Vendor Name (supplier), and extract all listed Tax Invoice Numbers, Bill Numbers, SO Numbers, reference codes, and line amounts (or debits). IMPORTANT: Do NOT extract the running balance or cumulative total as the amount. Extract ONLY the individual line amount or debit for that specific row. Strip trailing hyphens or dashes from invoice numbers. Keep rows in top-to-bottom order. If a line contains both an SO number and a Tax Invoice number, extract BOTH into their respective fields. Respond ONLY with a valid JSON object matching this schema: {\"supplier\":\"Supplier Name or empty string\",\"items\":[{\"so_no\":\"SO251030089\",\"tax_invoice\":\"ST251103022\",\"amount\":32.70}]}"
+            content: 'Extract the supplier name and EVERY SINGLE table row from top to bottom without skipping any row. Return ultra-compact JSON ONLY: {"s":"Supplier Name","r":[["SO_NO","TAX_INV_NO",DEBIT_AMOUNT]]}. Extract ONLY the individual row Debit/Amount (NEVER the running Balance). Strip trailing hyphens from codes. No extra text.'
           },
           {
             role: 'user',
             content: [
-              { type: 'text', text: "Analyze payment list. Extract supplier name and invoice codes/amounts without trailing dashes." },
+              { type: 'text', text: 'Extract ALL rows top-to-bottom in compact JSON {"s":"...","r":[["SO...","ST...",amount]]}. Do not skip any row.' },
               { type: 'image_url', image_url: { url: dataUrl } }
             ]
           }
         ], true);
+
+        if (rawGrokRes && typeof rawGrokRes === 'object' && Array.isArray(rawGrokRes.r)) {
+          extractedResult = {
+            supplier: String(rawGrokRes.s || rawGrokRes.supplier || '').trim(),
+            items: rawGrokRes.r.map((row, idx) => {
+              if (Array.isArray(row)) {
+                return {
+                  row_no: idx + 1,
+                  so_no: String(row[0] || '').trim(),
+                  tax_invoice: String(row[1] || '').trim(),
+                  amount: row[2] !== undefined ? row[2] : 0
+                };
+              }
+              return { row_no: idx + 1, ...row };
+            }),
+            ...(rawGrokRes._ocrText ? { _ocrText: rawGrokRes._ocrText } : {})
+          };
+        } else {
+          extractedResult = rawGrokRes;
+        }
       } else if (engineType === 'openai') {
         if (!parserSettings.openaiKey) throw new Error("OpenAI key missing.");
         
@@ -2987,10 +3298,11 @@ export default function Home() {
             body: JSON.stringify({
               model: parserSettings.openaiModel,
               response_format: { type: 'json_object' },
+              max_tokens: 4096,
               messages: [
-                { role: 'system', content: "Respond ONLY with a JSON object: { \"supplier\": \"Supplier Name\", \"items\": [{\"so_no\": \"SO251030089\", \"tax_invoice\": \"ST251103022\", \"amount\": 32.70}] }. Strip trailing dashes or hyphens from invoice codes." },
+                { role: 'system', content: "Extract EVERY SINGLE ROW from top to bottom without skipping any row. Respond ONLY with a JSON object: { \"supplier\": \"Supplier Name\", \"items\": [{\"row_no\": 1, \"so_no\": \"SO251030089\", \"tax_invoice\": \"ST251103022\", \"amount\": 32.70}] }. Strip trailing dashes or hyphens from invoice codes." },
                 { role: 'user', content: [
-                  { type: 'text', text: "Analyze payment list. Extract supplier name and invoice codes/amounts without trailing dashes." },
+                  { type: 'text', text: "Scan the entire payment list from first row to last row. Extract ALL rows without omitting any invoice." },
                   { type: 'image_url', image_url: { url: dataUrl } }
                 ]}
               ]
@@ -3105,29 +3417,7 @@ export default function Home() {
 
     // Auto-match and select Supplier from document if user hasn't already loaded unpaid invoices for a selected supplier
     if ((!paySelectedSupplier || currentUnpaid.length === 0) && detectedSupplier && suppliersList.length > 0) {
-      const cleanSupStr = (str) => String(str || '').toLowerCase().replace(/\b(pte|ltd|private|limited|inc|corp|co|singapore|sg)\b/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
-      const q = detectedSupplier.toLowerCase();
-      const qClean = cleanSupStr(detectedSupplier);
-      let bestMatch = null;
-      let maxScore = 0;
-      
-      suppliersList.forEach(s => {
-        const sName = (s.supplier_name || s.name || "").toLowerCase();
-        const sClean = cleanSupStr(sName);
-        if (sClean && qClean && (sClean === qClean || sClean.includes(qClean) || qClean.includes(sClean))) {
-          const score = (sClean === qClean ? 1000 : 100) + Math.min(sClean.length, qClean.length);
-          if (score > maxScore) {
-            maxScore = score;
-            bestMatch = s;
-          }
-        } else if (sName.includes(q) || q.includes(sName)) {
-          const score = Math.min(sName.length, q.length);
-          if (score > maxScore) {
-            maxScore = score;
-            bestMatch = s;
-          }
-        }
-      });
+      const bestMatch = findBestSupplierMatch(detectedSupplier);
 
       if (bestMatch) {
         logToConsole(`✓ Auto-matched Supplier from payment list: "${bestMatch.supplier_name || bestMatch.name}" (${bestMatch.name})`, 'success');
@@ -3278,8 +3568,36 @@ export default function Home() {
       parsedRows.forEach((r, i) => { r._origIdx = i; });
       parsedRows.sort((a, b) => (a.rowNo - b.rowNo) || (a._origIdx - b._origIdx));
     }
-    // 2) If we have the raw document text (PDF text / OCR), anchor each row to the line where its SO/ST code is printed
+    // 2) If we have the raw document text (PDF text / OCR), recover any SO/ST codes the AI skipped and anchor row order
     const sourceText = payListSourceTextRef.current || (extractedData && typeof extractedData === 'object' ? (extractedData._ocrText || '') : '');
+    if (sourceText) {
+      const existingNorms = new Set(codeTokens.map(t => t.norm));
+      const directMatches = String(sourceText).match(/\b(?:SO|ST|5O|S0|5T|S7)[A-Z0-9]{5,14}\b/gi) || [];
+      let recoveredCount = 0;
+      directMatches.forEach(rawCode => {
+        const cleanCode = rawCode.replace(/[-_/\s]+$/, '').trim();
+        const original = cleanCode.toLowerCase();
+        const norm = normalizeSoStDigits(original.replace(/[^a-z0-9]/g, ''));
+        if (norm.length >= 7 && !existingNorms.has(norm) && !noiseWords.has(norm)) {
+          existingNorms.add(norm);
+          const tokObj = { original, norm };
+          codeTokens.push(tokObj);
+          const rowSwapped = [];
+          const prefixMatch = norm.match(/^(so|st)(\d{5,})$/);
+          if (prefixMatch) {
+            const swapped = `${prefixMatch[1] === 'so' ? 'st' : 'so'}${prefixMatch[2]}`;
+            const swapObj = { original: swapped, norm: swapped };
+            swappedTokens.push(swapObj);
+            rowSwapped.push(swapObj);
+          }
+          parsedRows.push({ tokens: [tokObj], swapped: rowSwapped, amount: NaN, rowNo: null, matchedInvName: null });
+          recoveredCount++;
+        }
+      });
+      if (recoveredCount > 0) {
+        logToConsole(`✓ Recovered ${recoveredCount} additional invoice code(s) directly from document text.`, 'info');
+      }
+    }
     if (sourceText && parsedRows.length > 1) {
       const lineNorms = String(sourceText).split(/\r?\n/).map(l => normalizeSoStDigits(l.toLowerCase().replace(/[^a-z0-9]/g, '')));
       const fullNorm = lineNorms.join('|');
@@ -3358,6 +3676,41 @@ export default function Home() {
     // Pass 2: For any unmatched row, check SO <-> ST prefix counterparts (exact first, then partial)
     parsedRows.forEach(row => tryMatchRow(row, row.swapped, 'exact'));
     parsedRows.forEach(row => tryMatchRow(row, row.swapped, 'partial'));
+
+    // Pass 3: OCR 1-to-2 digit typo rescue — ONLY when BOTH the invoice code is >=85% similar AND the row's amount matches the invoice outstanding amount exactly.
+    // This rescues single-digit Vision/OCR misreads (e.g. 8 vs 9, 0 vs 6) without ever auto-ticking unrelated duplicate-amount invoices.
+    parsedRows.forEach(row => {
+      if (row.matchedInvName) return;
+      if (isNaN(row.amount) || row.amount <= 0) return;
+      const allToks = [...row.tokens, ...row.swapped].filter(t => t.norm && t.norm.length >= 6);
+      if (allToks.length === 0) return;
+
+      let bestInv = null;
+      let bestSim = 0;
+      for (const inv of currentUnpaid) {
+        if (nextChecks[inv.name]) continue;
+        if (Math.abs(inv.outstanding_amount - row.amount) >= 0.02) continue;
+
+        const invIdNorm = inv.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const billNoNorm = normalizeSoStDigits((inv.bill_no || '').toLowerCase().replace(/[^a-z0-9]/g, ''));
+        for (const tok of allToks) {
+          const simBill = billNoNorm.length >= 6 ? getLevenshteinSimilarity(tok.norm, billNoNorm) : 0;
+          const simId = invIdNorm.length >= 6 ? getLevenshteinSimilarity(tok.norm, invIdNorm) : 0;
+          const sim = Math.max(simBill, simId);
+          if (sim >= 0.85 && sim > bestSim) {
+            bestSim = sim;
+            bestInv = inv;
+          }
+        }
+      }
+      if (bestInv) {
+        nextChecks[bestInv.name] = true;
+        row.matchedInvName = bestInv.name;
+        matchedCount++;
+        sum += bestInv.outstanding_amount;
+        logToConsole(`✓ Rescued OCR typo row (${Math.round(bestSim * 100)}% code match + exact $${row.amount.toFixed(2)}): ${bestInv.bill_no || bestInv.name}`, 'info');
+      }
+    });
 
     // Do NOT auto-tick invoices by amount alone (e.g. duplicated amounts); they remain displayed in the list unticked.
 
@@ -4224,7 +4577,11 @@ export default function Home() {
                   color: selectedSupplierObject ? 'var(--status-success)' : 'var(--status-warn)',
                   fontWeight: '600'
                 }}>
-                  {selectedSupplierObject ? `✓ Matched with ERPNext: ${selectedSupplierObject.name}` : '⚠ Not matched with ERPNext supplier.'}
+                  {selectedSupplierObject
+                    ? `✓ Matched with ERPNext: ${selectedSupplierObject.name}`
+                    : ((invoiceForm.supplier || supplierQuery)
+                      ? 'ℹ New supplier — will be auto-created in ERPNext on Sync.'
+                      : '⚠ Supplier name is required.')}
                 </small>
               </div>
 
@@ -5483,11 +5840,32 @@ export default function Home() {
             )}
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
-              <div style={{ display: 'flex', gap: '8px' }}>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                {cameraModal.devices && cameraModal.devices.length > 1 && (
+                  <select
+                    value={cameraModal.deviceId || ''}
+                    onChange={(e) => startWebcamStream({ deviceId: e.target.value, facingMode: cameraModal.facingMode })}
+                    style={{
+                      padding: '6px 10px',
+                      fontSize: '12px',
+                      borderRadius: '6px',
+                      backgroundColor: 'var(--bg-input, #0f172a)',
+                      color: 'var(--text-primary, #f8fafc)',
+                      border: '1px solid var(--border-color, rgba(255,255,255,0.2))',
+                      maxWidth: '240px'
+                    }}
+                  >
+                    {cameraModal.devices.map((d, idx) => (
+                      <option key={d.deviceId || idx} value={d.deviceId}>
+                        {d.label || `Camera ${idx + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <button
                   type="button"
                   className="btn btn-secondary btn-small"
-                  onClick={() => startWebcamStream(cameraModal.facingMode === 'environment' ? 'user' : 'environment')}
+                  onClick={switchToNextCamera}
                 >
                   🔄 Switch Camera
                 </button>
